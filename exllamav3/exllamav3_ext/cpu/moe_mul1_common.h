@@ -3,6 +3,7 @@
 #if (defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86))
 
 #include "moe_mul1.h"
+#include "exl3_common.h"
 #include <c10/util/Half.h>
 
 #include <algorithm>
@@ -61,8 +62,19 @@
 
 namespace exl3_moe_cpu {
 
-constexpr uint32_t MUL1_MULT = 0x83DCD12Du;
-constexpr float HAD_SCALE = 0.088388347648f;
+// Format helpers are shared with the dense CPU reconstructor; see exl3_common.h for the one
+// implementation of the packing convention
+using exl3_common::HAD_SCALE;
+using exl3_common::MUL1_MULT;
+using exl3_common::decode_3inst;
+using exl3_common::decode_state_scalar;
+using exl3_common::hadamard_128_avx2;
+using exl3_common::hadamard_128_scalar;
+using exl3_common::half_to_float;
+using exl3_common::make_tc_perm;
+using exl3_common::make_tc_perm_inv;
+using exl3_common::mul1_k_inv;
+
 constexpr int MAX_M = 4;
 
 // int8 activations resolve a row in steps of 1/127 of its largest element. A row that is a few large
@@ -85,43 +97,9 @@ inline void cpu_pause()
 #endif
 }
 
-inline float half_to_float(at::Half h) { return static_cast<float>(h); }
-
-inline float mul1_k_inv()
-{
-    // fp16 0x1eee
-    static const float v = half_to_float(c10::Half(uint16_t(0x1eee), c10::Half::from_bits()));
-    return v;
-}
-
 // -------------------------------------------------------------------------------------------
 //   Format tables
 // -------------------------------------------------------------------------------------------
-
-// Matches tensor-core permutation baked into EXL3 tile storage format
-constexpr std::array<uint16_t, 256> make_tc_perm()
-{
-    std::array<uint16_t, 256> p{};
-    #pragma unroll
-    for (int t = 0; t < 32; ++t)
-    {
-        const int r0 = (t % 4) * 2, r1 = r0 + 1, r2 = r0 + 8, r3 = r0 + 9;
-        const int c0 = t / 4, c1 = c0 + 8;
-        p[t * 8 + 0] = r0 * 16 + c0; p[t * 8 + 1] = r1 * 16 + c0;
-        p[t * 8 + 2] = r2 * 16 + c0; p[t * 8 + 3] = r3 * 16 + c0;
-        p[t * 8 + 4] = r0 * 16 + c1; p[t * 8 + 5] = r1 * 16 + c1;
-        p[t * 8 + 6] = r2 * 16 + c1; p[t * 8 + 7] = r3 * 16 + c1;
-    }
-    return p;
-}
-
-constexpr std::array<uint16_t, 256> make_tc_perm_inv()
-{
-    std::array<uint16_t, 256> inv{};
-    const auto perm = make_tc_perm();
-    for (int i = 0; i < 256; ++i) inv[perm[i]] = i;
-    return inv;
-}
 
 // Bitrate of a tile: `bits` per weight, or bits + 0.5 with `hb` (the half-integer rates 1.5 / 2.5 / 3.5,
 // where consecutive states advance bits and bits + 1 alternately). In half-bit units:
@@ -216,32 +194,6 @@ constexpr bool word_pair_ok()
 
 template <int bits, bool hb>
 constexpr bool dword_pair_wins() { return !hb && (bits == 1 || bits == 2 || bits == 5); }
-
-inline uint32_t load_u32_(const uint16_t* ptr, int index)
-{
-    uint32_t v;
-    std::memcpy(&v, ptr + index * 2, sizeof(v));
-    return v;
-}
-
-template <int bits, bool hb>
-inline uint16_t decode_state_scalar(const uint16_t* packed, int t_offset)
-{
-    constexpr int words32 = tile_words32(bits, hb);
-    const int b1 = state_end(bits, hb, t_offset);
-    const int b0 = b1 - 16;
-    const int shift = ((b1 - 1) / 32 + 1) * 32 - b1;
-    const uint64_t merged = (static_cast<uint64_t>(load_u32_(packed, (b0 / 32) % words32)) << 32) |
-                            load_u32_(packed, ((b1 - 1) / 32) % words32);
-    return static_cast<uint16_t>(merged >> shift);
-}
-
-inline float decode_mul1_scalar(uint16_t state)
-{
-    const uint32_t x = static_cast<uint32_t>(state) * MUL1_MULT;
-    const int sum = (x & 0xff) + ((x >> 8) & 0xff) + ((x >> 16) & 0xff) + (x >> 24);
-    return (static_cast<float>(sum) - 510.0f) * mul1_k_inv();
-}
 
 // -------------------------------------------------------------------------------------------
 //   ISA capabilities, tier descriptors & prepared input structs
@@ -348,8 +300,6 @@ struct KSlice
 // -------------------------------------------------------------------------------------------
 
 // moe_mul1_prep.cpp
-void hadamard_128_scalar(float* v);
-M1_TARGET_AVX2 void hadamard_128_avx2(float* v);
 M1_TARGET_AVX2 M1_NOINLINE void prepare_block_avx2(const void* srcv, bool f16, const at::Half* suh, float* dst, int k);
 int quantize_row(const float* dst, int k, PreparedIn& p, int r, int slot, bool swz_int = false);
 void prepare_rows(const MoeCpuMatrix& mat, const at::Half* src_f16, const float* src_f32, int src_stride,

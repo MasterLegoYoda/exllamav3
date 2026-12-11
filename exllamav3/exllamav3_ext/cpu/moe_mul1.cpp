@@ -1140,7 +1140,7 @@ void forward_layer_raw(
             {
                 auto& lst = ar.per_expert[e];
                 if (lst.empty()) ar.touched_experts.push_back(e);
-                lst.emplace_back(t, half_to_float(wts[static_cast<size_t>(t) * top_k + j]));
+                lst.emplace_back(t, half_to_float(wts[static_cast<size_t>(t) * top_k + j].x));
             }
         }
     if (ar.touched_experts.empty()) return;

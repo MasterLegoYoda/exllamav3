@@ -27,7 +27,7 @@ void scalar_tiles(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, in
             float tile[256];
 
             for (int t = 0; t < 256; ++t)
-                tile[perm[t]] = decode_mul1_scalar(decode_state_scalar<bits, hb>(packed, t));
+                tile[perm[t]] = decode_3inst<2>(decode_state_scalar<bits, hb>(packed, t));
 
             for (int i = 0; i < m; ++i)
             {

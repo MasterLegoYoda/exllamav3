@@ -17,69 +17,8 @@ const bool g_wide_rows = []{
 //   Transforms
 // -------------------------------------------------------------------------------------------
 
-void hadamard_128_scalar(float* v)
-{
-    #pragma unroll
-    for (int width = 1; width < 128; width *= 2)
-        #pragma unroll
-        for (int base = 0; base < 128; base += 2 * width)
-            #pragma unroll
-            for (int i = 0; i < width; ++i) {
-                const float a = v[base + i];
-                const float b = v[base + width + i];
-                v[base + i] = a + b;
-                v[base + width + i] = a - b;
-            }
-}
-
-M1_TARGET_AVX2
-void hadamard_128_avx2(float* v)
-{
-    __m256 r[16];
-    #pragma unroll
-    for (int i = 0; i < 16; ++i) r[i] = _mm256_loadu_ps(v + i * 8);
-
-    // width 1: butterfly within adjacent pairs
-    #pragma unroll
-    for (int i = 0; i < 16; ++i)
-    {
-        const __m256 t = _mm256_permute_ps(r[i], 0b10110001);
-        r[i] = _mm256_blend_ps(_mm256_add_ps(r[i], t), _mm256_sub_ps(t, r[i]), 0b10101010);
-    }
-
-    // width 2: butterfly between 64-bit pairs
-    #pragma unroll
-    for (int i = 0; i < 16; ++i)
-    {
-        const __m256 t = _mm256_permute_ps(r[i], 0b01001110);
-        r[i] = _mm256_blend_ps(_mm256_add_ps(r[i], t), _mm256_sub_ps(t, r[i]), 0b11001100);
-    }
-
-    // width 4: butterfly between 128-bit halves
-    #pragma unroll
-    for (int i = 0; i < 16; ++i)
-    {
-        const __m256 t = _mm256_permute2f128_ps(r[i], r[i], 0x01);
-        r[i] = _mm256_blend_ps(_mm256_add_ps(r[i], t), _mm256_sub_ps(t, r[i]), 0b11110000);
-    }
-
-    // widths 8..64: whole-register butterflies
-    #pragma unroll
-    for (int width = 1; width < 16; width *= 2)
-        #pragma unroll
-        for (int base = 0; base < 16; base += 2 * width)
-            #pragma unroll
-            for (int i = 0; i < width; ++i)
-            {
-                const __m256 a = r[base + i];
-                const __m256 b = r[base + width + i];
-                r[base + i] = _mm256_add_ps(a, b);
-                r[base + width + i] = _mm256_sub_ps(a, b);
-            }
-
-    #pragma unroll
-    for (int i = 0; i < 16; ++i) _mm256_storeu_ps(v + i * 8, r[i]);
-}
+// hadamard_128_scalar / hadamard_128_avx2 come from exl3_common.h (shared with the dense
+// reconstructor)
 
 namespace {
 
@@ -330,9 +269,9 @@ void prepare_rows
                 float vals[128];
                 for (int i = 0; i < 128; ++i)
                 {
-                    const float xv = src_f16 ? half_to_float(src_f16[src_off + block + i])
+                    const float xv = src_f16 ? half_to_float(src_f16[src_off + block + i].x)
                                              : src_f32[src_off + block + i];
-                    vals[i] = xv * half_to_float(mat.suh[block + i]);
+                    vals[i] = xv * half_to_float(mat.suh[block + i].x);
                 }
                 hadamard_128(vals);
                 for (int i = 0; i < 128; ++i)
@@ -356,11 +295,11 @@ void transform_out(const MoeCpuMatrix& mat, float* tout, int m)
             hadamard_128(v);
             if (mat.bias)
                 for (int i = 0; i < 128; ++i)
-                    v[i] = v[i] * HAD_SCALE * half_to_float(mat.svh[block + i])
-                           + half_to_float(mat.bias[block + i]);
+                    v[i] = v[i] * HAD_SCALE * half_to_float(mat.svh[block + i].x)
+                           + half_to_float(mat.bias[block + i].x);
             else
                 for (int i = 0; i < 128; ++i)
-                    v[i] *= HAD_SCALE * half_to_float(mat.svh[block + i]);
+                    v[i] *= HAD_SCALE * half_to_float(mat.svh[block + i].x);
         }
 }
 

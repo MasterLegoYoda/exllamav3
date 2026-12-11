@@ -631,6 +631,92 @@ def test_lfm2_vl_vision_tower_cpu_end_to_end(monkeypatch):
 
 
 # ------------------------------------------------------------------------------------------------
+# GatedMLP.forward_cpu with interm_div != 1 and act_limit != 0: u must be divided before the
+# activation clamp and the summed output rescaled once, as the generic _forward_chunk branch
+# does. MiMo-V2's vision tower sets this on its last block (interm_dtype float, interm_div 16);
+# the undivided path clamps a ~div times larger u and yields a different activation.
+# ------------------------------------------------------------------------------------------------
+
+def _mlp_cpu_weights(key, hidden, interm, num_slices):
+    gen = torch.Generator().manual_seed(29)
+    def rnd(*shape):
+        return torch.randn(*shape, generator = gen).half()
+    per = interm // num_slices
+    t = {}
+    for s in range(num_slices):
+        suffix = f".slice.{s}" if num_slices > 1 else ""
+        t[f"{key}.gate_proj{suffix}.weight"] = rnd(per, hidden)
+        t[f"{key}.up_proj{suffix}.weight"] = rnd(per, hidden)
+        t[f"{key}.down_proj{suffix}.weight"] = rnd(hidden, per)
+    return t
+
+
+@pytest.mark.nogpu
+@pytest.mark.parametrize("num_slices", [1, 2])
+@pytest.mark.parametrize("native_act", [True, False])
+def test_gated_mlp_cpu_interm_div(monkeypatch, num_slices, native_act):
+    from types import SimpleNamespace
+    from exllamav3.model.config import InferParams
+    from exllamav3.modules.mlp import GatedMLP
+
+    hidden, interm, div, limit = 128, 256, 16.0, 0.5
+    key = "vision.blocks.1.mlp"
+    mlp = GatedMLP(
+        config = SimpleNamespace(
+            stc = StubSTC(_mlp_cpu_weights(key, hidden, interm, num_slices)),
+            infer_params = InferParams(),
+        ),
+        key = key,
+        hidden_size = hidden,
+        intermediate_size = interm,
+        key_gate = "gate_proj",
+        key_up = "up_proj",
+        key_down = "down_proj",
+        activation_fn = "silu",
+        out_dtype = torch.float,
+        interm_dtype = torch.float,
+        interm_div = div,
+        act_limit = limit,
+        pad_to = 128,
+        intermediate_split_size = 128 if num_slices > 1 else None,
+    )
+    assert mlp.num_slices == num_slices
+    mlp.load("cpu")
+    if not native_act:
+        # Both activation entry points must see the divided u
+        monkeypatch.setattr(GatedMLP, "_act_mul_cpu", lambda *args, **kwargs: False)
+
+    x = torch.randn(1, 17, hidden, generator = torch.Generator().manual_seed(3)).half()
+    with torch.inference_mode():
+        out = mlp.forward(x, {})
+        assert out.dtype == torch.float
+
+        def mlp_ref(divided):
+            # torch mirror of _forward_chunk's unfused branch: float g/u, clamp, one half round
+            d = None
+            for s in range(num_slices):
+                g = mlp.gates[s].forward(x, {})
+                u = mlp.ups[s].forward(x, {})
+                if divided:
+                    u = u / div
+                a = torch.empty_like(u, dtype = torch.half)
+                act = torch.nn.functional.silu(g.float())
+                uf = u.float().clamp(-limit, limit)
+                act = torch.minimum(act, torch.full_like(act, limit))
+                a.copy_((act * uf).to(a.dtype))
+                d_ = mlp.downs[s].forward(a, {})
+                d = d_ if d is None else d + d_
+            return d * div
+
+        ref = mlp_ref(True)
+        buggy = mlp_ref(False)
+
+    assert rel_err(buggy, ref) > 0.1, "test input does not expose the divided clamp"
+    err = rel_err(out, ref)
+    assert err < 2e-3, f"CPU forward diverges from the _forward_chunk reference: {err}"
+
+
+# ------------------------------------------------------------------------------------------------
 # fn_torch_sdpa_fallback_nocache with cu_seqlens: segmented execution must match per-segment
 # dense SDPA; the dense (non-varlen) path must be unchanged
 # ------------------------------------------------------------------------------------------------

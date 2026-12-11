@@ -1073,6 +1073,8 @@ class GatedMLP(Module):
                 g = self.gates[s].forward(x, params)
                 u = self.ups[s].forward(x, params)
                 a = torch.empty_like(u, dtype = torch.half) if self.interm_dtype != torch.half else u
+                if self.interm_div != 1.0:
+                    u *= 1.0 / self.interm_div   # act(g) * u is linear in u
                 if not self._act_mul_cpu(g, u, a):
                     self._act_torch(g, u, a)
                 d_ = self.downs[s].forward(a, params)
@@ -1080,6 +1082,11 @@ class GatedMLP(Module):
                 if d is None: d = d_
                 else: d += d_
                 del d_
+
+            # act(g) * u was scaled down before the activation (and, with act_limit, so was the
+            # clamp input); undo it once over the summed slices, before the collective
+            if self.interm_div != 1.0:
+                d *= self.interm_div
 
             if self.tp_reduce:
                 params["backend"].all_reduce(d)

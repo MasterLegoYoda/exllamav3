@@ -43,6 +43,14 @@ inline float half_add_bits(uint16_t a, uint16_t b)
     return static_cast<float>(ha + hb);
 }
 
+// mul1 codebook scale, fp16 0x1eee = 1/147.7; the decoder below and the integer kernel
+// epilogues both scale by it
+inline float mul1_k_inv()
+{
+    static const float v = half_to_float(0x1eee);
+    return v;
+}
+
 // Matches tensor-core permutation baked into the EXL3 tile storage format: state index ->
 // (row * 16 + col) within one 16x16 weight tile
 constexpr std::array<uint16_t, 256> make_tc_perm()
@@ -123,7 +131,7 @@ inline float decode_3inst(uint32_t x)
         // (byte_sum + 1024.0)
         const uint32_t sum =
             (x & 0xff) + ((x >> 8) & 0xff) + ((x >> 16) & 0xff) + ((x >> 24) & 0xff) + 0x6400u;
-        const float k_inv = half_to_float(0x1eee);   // 0.00677 = 1/147.7
+        const float k_inv = mul1_k_inv();
         const float k_bias = half_to_float(0xc931);  // (-1024.0 - 510.0) * k_inv
         const float h = half_to_float(static_cast<uint16_t>(sum));
         return std::fma(h, k_inv, k_bias);
@@ -141,8 +149,11 @@ inline float decode_3inst(uint32_t x)
 
 inline void hadamard_128_scalar(float* v)
 {
+    #pragma unroll
     for (int width = 1; width < 128; width *= 2)
+        #pragma unroll
         for (int base = 0; base < 128; base += 2 * width)
+            #pragma unroll
             for (int i = 0; i < width; ++i)
             {
                 const float a = v[base + i];
@@ -156,9 +167,11 @@ EXL3_CPU_TARGET_AVX2
 inline void hadamard_128_avx2(float* v)
 {
     __m256 r[16];
+    #pragma unroll
     for (int i = 0; i < 16; ++i) r[i] = _mm256_loadu_ps(v + i * 8);
 
     // width 1: butterfly within adjacent pairs
+    #pragma unroll
     for (int i = 0; i < 16; ++i)
     {
         const __m256 t = _mm256_permute_ps(r[i], 0b10110001);
@@ -166,6 +179,7 @@ inline void hadamard_128_avx2(float* v)
     }
 
     // width 2: butterfly between 64-bit pairs
+    #pragma unroll
     for (int i = 0; i < 16; ++i)
     {
         const __m256 t = _mm256_permute_ps(r[i], 0b01001110);
@@ -173,6 +187,7 @@ inline void hadamard_128_avx2(float* v)
     }
 
     // width 4: butterfly between 128-bit halves
+    #pragma unroll
     for (int i = 0; i < 16; ++i)
     {
         const __m256 t = _mm256_permute2f128_ps(r[i], r[i], 0x01);
@@ -180,8 +195,11 @@ inline void hadamard_128_avx2(float* v)
     }
 
     // widths 8..64: whole-register butterflies
+    #pragma unroll
     for (int width = 1; width < 16; width *= 2)
+        #pragma unroll
         for (int base = 0; base < 16; base += 2 * width)
+            #pragma unroll
             for (int i = 0; i < width; ++i)
             {
                 const __m256 a = r[base + i];
@@ -190,6 +208,7 @@ inline void hadamard_128_avx2(float* v)
                 r[base + width + i] = _mm256_sub_ps(a, b);
             }
 
+    #pragma unroll
     for (int i = 0; i < 16; ++i) _mm256_storeu_ps(v + i * 8, r[i]);
 }
 
